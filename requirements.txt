@@ -1,5 +1,5 @@
 fastapi>=0.115.0
 uvicorn>=0.30.0
-yt-dlp[default]
+yt-dlp[default,deno]
 curl-cffi
 httpx>=0.27.0

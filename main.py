@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse, Response
 import yt_dlp
 import httpx
+import subprocess
 import tempfile
 import threading
 import shutil
@@ -11,7 +12,7 @@ import time
 import uuid
 import os
 
-app = FastAPI(title="Viora Play Studio Backend v2")
+app = FastAPI(title="Viora Play Studio Backend v3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,7 +22,6 @@ app.add_middleware(
     expose_headers=["Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges"],
 )
 
-# In-memory job tracker & audio stream cache
 JOBS = {}
 STREAM_CACHE = {}
 
@@ -30,7 +30,7 @@ AUDIO_MAP = {
     "mp3-256": ("mp3", "256", True),
     "mp3-192": ("mp3", "192", True),
     "mp3-128": ("mp3", "128", True),
-    "m4a-256": ("m4a", "256", False),       # Direct M4A: Instant, no FFmpeg CPU encode!
+    "m4a-256": ("m4a", "256", False),
     "wav-lossless": ("wav", "0", True),
     "flac-lossless": ("flac", "0", True),
     "ogg-opus": ("vorbis", "192", True),
@@ -45,63 +45,142 @@ HEIGHT_MAP = {
     "mp4-360": 360,
 }
 
-CLIENT_STRATEGIES = [
-    {"youtube": {"player_client": ["android_vr", "tv"]}},
-    {"youtube": {"player_client": ["ios", "mweb"]}},
-    {"youtube": {"player_client": ["android", "web"]}},
-    None,
+SECRET_COOKIE_PATHS = [
+    "/etc/secrets/cookies.txt",
+    "/etc/secrets/yt_cookies.txt",
+    "/app/cookies.txt",
 ]
+
+
+def _get_deno_version():
+    deno_bin = shutil.which("deno")
+    if not deno_bin:
+        return None
+    try:
+        out = subprocess.check_output([deno_bin, "--version"], text=True, timeout=5)
+        return out.splitlines()[0].strip()
+    except Exception:
+        return deno_bin
+
+
+def _normalize_cookies_text(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    # If base64-encoded (no tabs and no Netscape header)
+    if "# Netscape HTTP Cookie File" not in text and "\t" not in text and "\\t" not in text:
+        try:
+            decoded = base64.b64decode(text).decode("utf-8", errors="ignore").strip()
+            if "\t" in decoded or "youtube.com" in decoded:
+                text = decoded
+        except Exception:
+            pass
+    # Convert literal escaped \n / \t if pasted in escaped form
+    if "\\n" in text and "\n" not in text:
+        text = text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    if "\\t" in text and "\t" not in text:
+        text = text.replace("\\t", "\t")
+    # Normalize CRLF -> LF for Linux
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _count_valid_cookie_lines(text: str) -> int:
+    count = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if len(s.split("\t")) >= 7:
+            count += 1
+    return count
+
+
+def _load_raw_cookies():
+    for path in SECRET_COOKIE_PATHS:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = _normalize_cookies_text(f.read())
+                if content:
+                    return "secret_file", content
+            except Exception:
+                pass
+    env_raw = os.environ.get("YT_COOKIES", "").strip()
+    if env_raw:
+        content = _normalize_cookies_text(env_raw)
+        if content:
+            return "env_var", content
+    return "none", ""
+
+
+def _prepare_cookie_file(tmp_dir: str):
+    source, content = _load_raw_cookies()
+    if not content:
+        return None, 0
+    valid_lines = _count_valid_cookie_lines(content)
+    if valid_lines == 0:
+        # Don't pass a broken/single-line cookie file to yt-dlp (causes HTTP 400 / Failed to extract)
+        return None, 0
+    cookie_path = os.path.join(tmp_dir, "cookies.txt")
+    with open(cookie_path, "w", encoding="utf-8", newline="\n") as f:
+        if not content.startswith("# Netscape HTTP Cookie File"):
+            f.write("# Netscape HTTP Cookie File\n")
+        f.write(content)
+        if not content.endswith("\n"):
+            f.write("\n")
+    return cookie_path, valid_lines
+
+
+def _build_strategies(cookie_file: str):
+    # In yt-dlp 2026+, default clients (tv_samsung/web_embedded/web with Deno) respect cookies properly.
+    # Avoid android_vr/ios with cookies because those clients ignore/drop cookies!
+    strategies = []
+    if cookie_file:
+        strategies.append(("default+cookies", True, None))
+        strategies.append(("tv_samsung+web_embedded+cookies", True, {"youtube": {"player_client": ["tv_samsung", "web_embedded", "web"]}}))
+        strategies.append(("tv+web_safari+cookies", True, {"youtube": {"player_client": ["tv", "web_safari", "mweb"]}}))
+    # Fallback without cookies (in case cookies expired or video is public)
+    strategies.append(("default_no_cookies", False, None))
+    strategies.append(("tv_samsung_visionos", False, {"youtube": {"player_client": ["tv_samsung", "visionos"]}}))
+    return strategies
 
 
 def _cleanup_expired():
     now = time.time()
-    # Clean jobs older than 20 minutes
     stale_jobs = [jid for jid, j in list(JOBS.items()) if now - j.get("created_at", 0) > 1200]
     for jid in stale_jobs:
         j = JOBS.pop(jid, None)
         if j and j.get("tmp_dir"):
             shutil.rmtree(j["tmp_dir"], ignore_errors=True)
-    # Clean stream cache older than 40 minutes
     stale_streams = [sid for sid, s in list(STREAM_CACHE.items()) if now - s.get("created_at", 0) > 2400]
     for sid in stale_streams:
         STREAM_CACHE.pop(sid, None)
-
-
-def _prepare_cookie_file(tmp_dir: str):
-    raw = os.environ.get("YT_COOKIES", "").strip()
-    if not raw:
-        return None
-    cookie_path = os.path.join(tmp_dir, "cookies.txt")
-    if "# Netscape HTTP Cookie File" in raw or "\t" in raw:
-        content = raw
-    else:
-        try:
-            content = base64.b64decode(raw).decode("utf-8", errors="ignore")
-        except Exception:
-            content = raw
-    with open(cookie_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return cookie_path
 
 
 @app.get("/")
 @app.get("/health")
 def health():
     _cleanup_expired()
+    src, content = _load_raw_cookies()
+    valid_lines = _count_valid_cookie_lines(content) if content else 0
     return {
         "status": "ok",
-        "version": "2.0",
+        "version": "3.0",
         "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown"),
-        "cookies_loaded": bool(os.environ.get("YT_COOKIES", "").strip()),
+        "deno": _get_deno_version(),
+        "cookies_source": src,
+        "cookies_loaded": valid_lines > 0,
+        "valid_cookie_lines": valid_lines,
     }
 
 
-# ==================== BACKGROUND AUDIO STREAMING (iPhone & Android Lock-Screen Ready) ====================
+# ==================== BACKGROUND AUDIO STREAMING (Lock-Screen Ready) ====================
 @app.get("/api/audio-meta")
 def audio_meta(url: str):
     _cleanup_expired()
     tmp_dir = tempfile.mkdtemp(prefix="viora_meta_")
-    cookie_file = _prepare_cookie_file(tmp_dir)
+    cookie_file, valid_lines = _prepare_cookie_file(tmp_dir)
 
     base_opts = {
         "noplaylist": True,
@@ -110,20 +189,19 @@ def audio_meta(url: str):
         "geo_bypass": True,
         "socket_timeout": 15,
         "retries": 2,
-        # Prefer M4A/AAC so iPhone Safari plays smoothly even when screen is locked
         "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[protocol^=http]/bestaudio/best",
     }
-    if cookie_file:
-        base_opts["cookiefile"] = cookie_file
 
     last_error = None
     extracted = None
 
     try:
-        for strategy in CLIENT_STRATEGIES:
+        for label, use_cookies, ext_args in _build_strategies(cookie_file):
             opts = dict(base_opts)
-            if strategy:
-                opts["extractor_args"] = strategy
+            if use_cookies and cookie_file:
+                opts["cookiefile"] = cookie_file
+            if ext_args:
+                opts["extractor_args"] = ext_args
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -150,7 +228,7 @@ def audio_meta(url: str):
                         }
                         break
             except Exception as e:
-                last_error = str(e)
+                last_error = f"[{label}] {e}"
                 continue
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -223,16 +301,12 @@ async def stream_audio(sid: str, request: Request):
             await upstream.aclose()
             await client.aclose()
 
-    return StreamingResponse(
-        body_iter(),
-        status_code=upstream.status_code,
-        headers=resp_headers,
-    )
+    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
 
 
-# ==================== FAST ASYNC DOWNLOAD JOBS (No Timeout + Real Progress!) ====================
+# ==================== FAST ASYNC DOWNLOAD JOBS ====================
 def _run_download_core(url: str, fmt: str, tmp_dir: str, progress_cb=None):
-    cookie_file = _prepare_cookie_file(tmp_dir)
+    cookie_file, valid_lines = _prepare_cookie_file(tmp_dir)
 
     def _progress_hook(d):
         if not progress_cb:
@@ -271,17 +345,12 @@ def _run_download_core(url: str, fmt: str, tmp_dir: str, progress_cb=None):
         "postprocessor_hooks": [_post_hook],
     }
 
-    if cookie_file:
-        base_opts["cookiefile"] = cookie_file
-
     if fmt in AUDIO_MAP:
         codec, quality, needs_encode = AUDIO_MAP[fmt]
         ext_out = "ogg" if codec == "vorbis" else codec
         if not needs_encode and codec == "m4a":
-            # Native M4A: Zero re-encoding -> 5x-10x faster on Render Free CPU!
             base_opts["format"] = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
         else:
-            # Always grab small audio-only stream first (never download heavy video for MP3)
             base_opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
             base_opts["postprocessors"] = [
                 {
@@ -291,7 +360,6 @@ def _run_download_core(url: str, fmt: str, tmp_dir: str, progress_cb=None):
                 }
             ]
             if codec == "mp3":
-                # Fast FFmpeg encoding for low-CPU cloud server
                 base_opts["postprocessor_args"] = {
                     "ffmpeg": ["-threads", "2", "-compression_level", "0"]
                 }
@@ -308,12 +376,14 @@ def _run_download_core(url: str, fmt: str, tmp_dir: str, progress_cb=None):
     last_error = None
     final_file = None
 
-    for idx, strategy in enumerate(CLIENT_STRATEGIES):
+    for idx, (label, use_cookies, ext_args) in enumerate(_build_strategies(cookie_file)):
         opts = dict(base_opts)
-        if strategy:
-            opts["extractor_args"] = strategy
+        if use_cookies and cookie_file:
+            opts["cookiefile"] = cookie_file
+        if ext_args:
+            opts["extractor_args"] = ext_args
         if progress_cb:
-            progress_cb(8, "Connecting to media source..." if idx == 0 else f"Trying alternate route ({idx + 1})...")
+            progress_cb(8, "Connecting to media source..." if idx == 0 else f"Trying route {idx + 1} ({label})...")
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
@@ -332,12 +402,12 @@ def _run_download_core(url: str, fmt: str, tmp_dir: str, progress_cb=None):
             if final_file and os.path.exists(final_file):
                 return final_file
         except Exception as e:
-            last_error = str(e)
+            last_error = f"[{label}] {e}"
             continue
 
     err_msg = last_error or "Unable to download this media link."
-    if "Sign in to confirm" in err_msg or "Failed to extract any player response" in err_msg:
-        err_msg += " (Tip: Add YT_COOKIES in Render if YouTube restricts this server IP.)"
+    if valid_lines == 0:
+        err_msg += " (Note: 0 valid cookie lines loaded! Upload cookies.txt as a Render Secret File at /etc/secrets/cookies.txt.)"
     raise RuntimeError(err_msg)
 
 
@@ -411,7 +481,6 @@ def job_file(job_id: str):
     )
 
 
-# Legacy direct download route (kept for compatibility)
 @app.get("/api/download")
 def download_legacy(url: str, format: str = "mp4-1080", background_tasks: BackgroundTasks = None):
     tmp_dir = tempfile.mkdtemp(prefix="viora_")
